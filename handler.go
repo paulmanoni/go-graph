@@ -11,6 +11,9 @@ import (
 	"sync"
 
 	"github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/gqlerrors"
+	"github.com/graphql-go/graphql/language/parser"
+	"github.com/graphql-go/graphql/language/source"
 	"github.com/graphql-go/handler"
 )
 
@@ -184,7 +187,9 @@ func releaseResponseWriterWrapper(rw *responseWriterWrapper) {
 // gqlRequestBody is a minimal typed view of the GraphQL request envelope used
 // to extract the query string without allocating a generic map[string]any.
 type gqlRequestBody struct {
-	Query string `json:"query"`
+	Query         string                 `json:"query"`
+	Variables     map[string]interface{} `json:"variables"`
+	OperationName string                 `json:"operationName"`
 }
 
 // gqlError / gqlErrorResponse mirror the GraphQL error response shape using
@@ -391,6 +396,14 @@ func NewHTTP(graphCtx *GraphContext) http.HandlerFunc {
 	if graphCtx == nil {
 		graphCtx = &GraphContext{DEBUG: true, Playground: true}
 	}
+	if graphCtx.CachedExecution {
+		if graphCtx.ValidationOptions == nil {
+			graphCtx.ValidationOptions = &ValidationOptions{}
+		}
+		if graphCtx.ValidationOptions.QueryCache == nil {
+			graphCtx.ValidationOptions.QueryCache = NewQueryASTCache(256)
+		}
+	}
 
 	// Build handler (panic if schema building fails)
 	h, err := New(*graphCtx)
@@ -446,6 +459,8 @@ func NewHTTP(graphCtx *GraphContext) http.HandlerFunc {
 
 		// Extract query for validation
 		var query string
+		var requestBody gqlRequestBody
+		jsonPost := false
 		if r.Method == http.MethodPost {
 			// Read body into a pooled buffer. The buffer must outlive h.ServeHTTP
 			// since r.Body wraps its bytes, so release via defer at closure scope.
@@ -467,9 +482,9 @@ func NewHTTP(graphCtx *GraphContext) http.HandlerFunc {
 				}
 			} else {
 				// Try to parse as JSON
-				var requestBody gqlRequestBody
 				if err := json.Unmarshal(bodyBytes, &requestBody); err == nil {
 					query = requestBody.Query
+					jsonPost = true
 				}
 			}
 
@@ -527,6 +542,14 @@ func NewHTTP(graphCtx *GraphContext) http.HandlerFunc {
 			}
 		}
 
+		// Execute straight from the cached AST: parse and spec-validate each
+		// distinct query once, then graphql.Execute per request — skipping the
+		// re-parse and re-validation graphql-go's handler does every time.
+		if graphCtx.CachedExecution && jsonPost && query != "" {
+			executeFromCache(w, r, graphCtx, schema, &requestBody, fastRootValue(graphCtx, r, token, result.details))
+			return
+		}
+
 		// Wrap response writer for sanitization if enabled
 		if graphCtx.EnableSanitization {
 			wrapper := acquireResponseWriterWrapper(w)
@@ -537,4 +560,85 @@ func NewHTTP(graphCtx *GraphContext) http.HandlerFunc {
 			h.ServeHTTP(w, r)
 		}
 	}
+}
+
+// fastRootValue builds the per-request root object for CachedExecution the
+// way New's RootObjectFn intends: the custom RootObjectFn's returned map
+// (the standard handler drops it), with the extracted token and the user
+// details NewHTTP already fetched laid on top.
+func fastRootValue(graphCtx *GraphContext, r *http.Request, token string, details interface{}) map[string]interface{} {
+	root := map[string]interface{}{}
+	if graphCtx.RootObjectFn != nil {
+		if m := graphCtx.RootObjectFn(r.Context(), r); m != nil {
+			root = m
+		}
+	}
+	if token != "" {
+		root["token"] = token
+		if details != nil {
+			root["details"] = details
+		}
+	}
+	return root
+}
+
+// executeFromCache runs a POST JSON request against the cached document:
+// parse on first sight, spec-validate once per schema, execute every time.
+func executeFromCache(w http.ResponseWriter, r *http.Request, graphCtx *GraphContext, schema *graphql.Schema, rb *gqlRequestBody, rootValue map[string]interface{}) {
+	cache := graphCtx.ValidationOptions.QueryCache
+	doc := cache.get(rb.Query)
+	if doc == nil {
+		src := source.NewSource(&source.Source{Body: []byte(rb.Query), Name: "GraphQL request"})
+		parsed, err := parser.Parse(parser.ParseParams{Source: src})
+		if err != nil {
+			writeGraphQLResult(w, graphCtx, &graphql.Result{Errors: gqlerrors.FormatErrors(err)})
+			return
+		}
+		doc = parsed
+		cache.put(rb.Query, doc)
+	}
+	errs, done := cache.spec(rb.Query, schema)
+	if !done {
+		if vr := graphql.ValidateDocument(schema, doc, nil); !vr.IsValid {
+			errs = vr.Errors
+		}
+		cache.setSpec(rb.Query, schema, errs)
+	}
+	if len(errs) > 0 {
+		writeGraphQLResult(w, graphCtx, &graphql.Result{Errors: errs})
+		return
+	}
+	writeGraphQLResult(w, graphCtx, graphql.Execute(graphql.ExecuteParams{
+		Schema:        *schema,
+		Root:          rootValue,
+		AST:           doc,
+		OperationName: rb.OperationName,
+		Args:          rb.Variables,
+		Context:       r.Context(),
+	}))
+}
+
+// writeGraphQLResult writes a result the way the standard handler would:
+// 200 with an errors field, pretty when configured, sanitized when enabled.
+func writeGraphQLResult(w http.ResponseWriter, graphCtx *GraphContext, result *graphql.Result) {
+	var payload []byte
+	var err error
+	if graphCtx.Pretty {
+		payload, err = json.MarshalIndent(result, "", "\t")
+	} else {
+		payload, err = json.Marshal(result)
+	}
+	if err != nil {
+		http.Error(w, "failed to encode response", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if graphCtx.EnableSanitization {
+		wrapper := acquireResponseWriterWrapper(w)
+		_, _ = wrapper.Write(payload)
+		wrapper.sanitizeAndWrite()
+		releaseResponseWriterWrapper(wrapper)
+		return
+	}
+	_, _ = w.Write(payload)
 }

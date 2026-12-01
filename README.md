@@ -2841,9 +2841,28 @@ map; when `max` entries is reached the map is swapped for a fresh one (coarse ev
 bounded without the overhead of a per-entry LRU. Cached ASTs are read-only — validation rules must not
 mutate them.
 
-> Note: graphql-go's handler still parses the query a second time during execution. The cache eliminates
-> the validation-side parse only. Fully eliminating the double-parse requires invoking `graphql.Do`
-> directly instead of using `handler.Handler`.
+To eliminate the second parse too, turn on `CachedExecution`: POST JSON requests are then answered
+straight from the cached document — each distinct query is parsed and spec-validated once, and every
+later request goes directly to `graphql.Execute`. GET requests, form posts and DEBUG mode fall back
+to the standard handler.
+
+```go
+graph.NewHTTP(&graph.GraphContext{
+    CachedExecution: true, // uses ValidationOptions.QueryCache, creating a 256-entry cache if unset
+    // ...
+})
+```
+
+End-to-end through `httptest` on the hello schema:
+
+| | ns/op | B/op | allocs/op |
+|---|---|---|---|
+| standard handler | ~28.1 μs | 33,141 | 434 |
+| `CachedExecution` (hit) | **~7.4 μs** | **8,997** | **55** |
+
+~3.8× faster and ~8× fewer allocations per request. Note: with `CachedExecution` the root object is
+built from `RootObjectFn`'s return value (merged with token/details); the standard handler ignores
+that return value.
 
 ### Key Takeaways
 

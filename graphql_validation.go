@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/gqlerrors"
 	"github.com/graphql-go/graphql/language/ast"
 	"github.com/graphql-go/graphql/language/parser"
 	"github.com/graphql-go/graphql/language/source"
@@ -19,8 +20,17 @@ import (
 // Rules walk the AST read-only; callers MUST NOT mutate cached ASTs.
 type QueryASTCache struct {
 	mu      sync.RWMutex
-	entries map[string]*ast.Document
+	entries map[string]*astEntry
 	max     int
+}
+
+// astEntry is one cached query: its parsed document and, once CachedExecution
+// has seen it, the outcome of graphql-go's spec validation against a schema.
+type astEntry struct {
+	doc        *ast.Document
+	specDone   bool
+	specSchema *graphql.Schema
+	specErrs   []gqlerrors.FormattedError
 }
 
 // NewQueryASTCache returns a cache bounded to maxEntries. A non-positive
@@ -31,7 +41,7 @@ func NewQueryASTCache(maxEntries int) *QueryASTCache {
 		maxEntries = 1
 	}
 	return &QueryASTCache{
-		entries: make(map[string]*ast.Document, maxEntries),
+		entries: make(map[string]*astEntry, maxEntries),
 		max:     maxEntries,
 	}
 }
@@ -41,9 +51,12 @@ func (c *QueryASTCache) get(query string) *ast.Document {
 		return nil
 	}
 	c.mu.RLock()
-	doc := c.entries[query]
+	e := c.entries[query]
 	c.mu.RUnlock()
-	return doc
+	if e == nil {
+		return nil
+	}
+	return e.doc
 }
 
 func (c *QueryASTCache) put(query string, doc *ast.Document) {
@@ -52,9 +65,36 @@ func (c *QueryASTCache) put(query string, doc *ast.Document) {
 	}
 	c.mu.Lock()
 	if len(c.entries) >= c.max {
-		c.entries = make(map[string]*ast.Document, c.max)
+		c.entries = make(map[string]*astEntry, c.max)
 	}
-	c.entries[query] = doc
+	c.entries[query] = &astEntry{doc: doc}
+	c.mu.Unlock()
+}
+
+// spec returns the cached spec-validation outcome of query against schema.
+// done is false when the query hasn't been validated against this schema yet.
+func (c *QueryASTCache) spec(query string, schema *graphql.Schema) (errs []gqlerrors.FormattedError, done bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	e := c.entries[query]
+	if e != nil && e.specDone && e.specSchema == schema {
+		errs, done = e.specErrs, true
+	}
+	c.mu.RUnlock()
+	return errs, done
+}
+
+// setSpec records the spec-validation outcome of query against schema.
+func (c *QueryASTCache) setSpec(query string, schema *graphql.Schema, errs []gqlerrors.FormattedError) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if e := c.entries[query]; e != nil {
+		e.specDone, e.specSchema, e.specErrs = true, schema, errs
+	}
 	c.mu.Unlock()
 }
 

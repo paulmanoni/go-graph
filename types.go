@@ -89,6 +89,17 @@ type GraphContext struct {
 	// Default: false (validation enabled)
 	DEBUG bool
 
+	// CachedExecution answers POST JSON requests straight from the cached
+	// query AST: each distinct query is parsed and spec-validated once,
+	// then every later request runs graphql.Execute on the cached document
+	// — eliminating the re-parse and re-validation graphql-go's handler
+	// performs per request. Uses ValidationOptions.QueryCache, creating a
+	// 256-entry cache when none is configured. GET requests, form posts
+	// and DEBUG mode fall back to the standard handler. The root object is
+	// built from RootObjectFn's RETURN value (merged with token/details),
+	// which the standard handler currently ignores.
+	CachedExecution bool
+
 	// RootObjectFn: Custom function to set up root object for each request
 	// Called before token extraction and user details fetching
 	RootObjectFn func(ctx context.Context, r *http.Request) map[string]interface{}
