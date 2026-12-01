@@ -141,3 +141,18 @@ func BenchmarkHandlerExecution(b *testing.B) {
 		h.ServeHTTP(w, req)
 	}
 }
+
+func BenchmarkCachedExecutionParallel(b *testing.B) {
+	h, _ := cachedExecHandler(b, nil)
+	body := []byte(`{"query":"{ hello }"}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			req := httptest.NewRequest(http.MethodPost, "/graphql", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+		}
+	})
+}

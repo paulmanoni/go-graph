@@ -488,8 +488,11 @@ func NewHTTP(graphCtx *GraphContext) http.HandlerFunc {
 				}
 			}
 
-			// Restore body for GraphQL handler
-			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			// Restore body for the standard handler; the cached-execution
+			// path never reads it again, so it skips the copy.
+			if !(graphCtx.CachedExecution && jsonPost && query != "") {
+				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			}
 		} else if r.Method == http.MethodGet {
 			query = r.URL.Query().Get("query")
 		}
